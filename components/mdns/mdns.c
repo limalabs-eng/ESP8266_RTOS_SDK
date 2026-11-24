@@ -180,7 +180,7 @@ static const char * _mdns_get_service_instance_name(mdns_service_t * service)
  *
  * @return the address after the parsed FQDN in the packet or NULL on error
  */
-static const uint8_t * _mdns_read_fqdn(const uint8_t * packet, const uint8_t * start, mdns_name_t * name, char * buf)
+static const uint8_t * _mdns_read_fqdn(const uint8_t * packet, const uint8_t * end, const uint8_t * start, mdns_name_t * name, char * buf)
 {
     static int depth = 0;
     if (++depth > MDNS_MAX_FQDN_DEPTH) {
@@ -188,7 +188,7 @@ static const uint8_t * _mdns_read_fqdn(const uint8_t * packet, const uint8_t * s
         return NULL;
     }
     size_t index = 0;
-    while (start[index]) {
+    while ((start + index < end) && start[index]) {
         if (name->parts == 4) {
             name->invalid = true;
         }
@@ -196,6 +196,11 @@ static const uint8_t * _mdns_read_fqdn(const uint8_t * packet, const uint8_t * s
         if (len < 0xC0) {
             if (len > 63) {
                 //length can not be more than 63
+                depth--;
+                return NULL;
+            }
+            if (start + index + len > end) {
+                /* label continues past the end of the packet */
                 depth--;
                 return NULL;
             }
@@ -217,19 +222,28 @@ static const uint8_t * _mdns_read_fqdn(const uint8_t * packet, const uint8_t * s
                 memcpy(mdns_name_ptrs[name->parts++], buf, len+1);
             }
         } else {
+            if (start + index >= end) {
+                depth--;
+                return NULL;
+            }
             size_t address = (((uint16_t)len & 0x3F) << 8) | start[index++];
             if ((packet + address) >= start) {
                 //reference address can not be after where we are
                 depth--;
                 return NULL;
             }
-            if (_mdns_read_fqdn(packet, packet + address, name, buf)) {
+            if (_mdns_read_fqdn(packet, end, packet + address, name, buf)) {
                 depth--;
                 return start + index;
             }
             depth--;
             return NULL;
         }
+    }
+    if (start + index >= end) {
+        /* no zero-length terminator inside the packet */
+        depth--;
+        return NULL;
     }
     depth--;
     return start + index + 1;
@@ -411,7 +425,7 @@ search_next:
         name.service[0] = 0;
         name.proto[0] = 0;
         name.domain[0] = 0;
-        const uint8_t * content = _mdns_read_fqdn(packet, len_location, &name, buf);
+        const uint8_t * content = _mdns_read_fqdn(packet, packet + *index, len_location, &name, buf);
         if (!content) {
             //not a readable fqdn?
             return 0;
@@ -2346,7 +2360,7 @@ static inline uint32_t _mdns_read_u32(const uint8_t * packet, uint16_t index)
  *
  * @return the address after the parsed FQDN in the packet or NULL on error
  */
-static const uint8_t * _mdns_parse_fqdn(const uint8_t * packet, const uint8_t * start, mdns_name_t * name)
+static const uint8_t * _mdns_parse_fqdn(const uint8_t * packet, const uint8_t * end, const uint8_t * start, mdns_name_t * name)
 {
     name->parts = 0;
     name->sub = 0;
@@ -2358,7 +2372,7 @@ static const uint8_t * _mdns_parse_fqdn(const uint8_t * packet, const uint8_t * 
 
     static char buf[MDNS_NAME_BUF_LEN];
 
-    const uint8_t * next_data = (uint8_t*)_mdns_read_fqdn(packet, start, name, buf);
+    const uint8_t * next_data = (uint8_t*)_mdns_read_fqdn(packet, end, start, name, buf);
     if (!next_data) {
         return 0;
     }
@@ -2646,7 +2660,7 @@ void mdns_parse_packet(mdns_rx_packet_t * packet)
         uint8_t qs = header.questions;
 
         while (qs--) {
-            content = _mdns_parse_fqdn(data, content, name);
+            content = _mdns_parse_fqdn(data, data + len, content, name);
             if (!content) {
                 header.answers = 0;
                 header.additional = 0;
@@ -2723,7 +2737,7 @@ void mdns_parse_packet(mdns_rx_packet_t * packet)
 
         while (content < (data + len)) {
 
-            content = _mdns_parse_fqdn(data, content, name);
+            content = _mdns_parse_fqdn(data, data + len, content, name);
             if (!content) {
                 goto clear_rx_packet;//error
             }
@@ -2773,7 +2787,7 @@ void mdns_parse_packet(mdns_rx_packet_t * packet)
             }
 
             if (type == MDNS_TYPE_PTR) {
-                if (!_mdns_parse_fqdn(data, data_ptr, name)) {
+                if (!_mdns_parse_fqdn(data, data + len, data_ptr, name)) {
                     continue;//error
                 }
                 if (search_result) {
@@ -2811,7 +2825,7 @@ void mdns_parse_packet(mdns_rx_packet_t * packet)
                     }
                 }
 
-                if (!_mdns_parse_fqdn(data, data_ptr + MDNS_SRV_FQDN_OFFSET, name)) {
+                if (!_mdns_parse_fqdn(data, data + len, data_ptr + MDNS_SRV_FQDN_OFFSET, name)) {
                     continue;//error
                 }
                 uint16_t priority = _mdns_read_u16(data_ptr, MDNS_SRV_PRIORITY_OFFSET);
@@ -4799,7 +4813,7 @@ void mdns_debug_packet(const uint8_t * data, size_t len)
         uint8_t qs = header.questions;
 
         while (qs--) {
-            content = _mdns_parse_fqdn(data, content, name);
+            content = _mdns_parse_fqdn(data, data + len, content, name);
             if (!content) {
                 header.answers = 0;
                 header.additional = 0;
@@ -4850,7 +4864,7 @@ void mdns_debug_packet(const uint8_t * data, size_t len)
 
         while (content < (data + len)) {
 
-            content = _mdns_parse_fqdn(data, content, name);
+            content = _mdns_parse_fqdn(data, data + len, content, name);
             if (!content) {
                 _mdns_dbg_printf("ERROR: %s:%u\n", __FILE__, __LINE__);
                 break;
@@ -4918,13 +4932,13 @@ void mdns_debug_packet(const uint8_t * data, size_t len)
             _mdns_dbg_printf("%u ", ttl);
             _mdns_dbg_printf("[%u] ", data_len);
             if (type == MDNS_TYPE_PTR) {
-                if (!_mdns_parse_fqdn(data, data_ptr, name)) {
+                if (!_mdns_parse_fqdn(data, data + len, data_ptr, name)) {
                     _mdns_dbg_printf("ERROR: %s:%u\n", __FILE__, __LINE__);
                     continue;
                 }
                 _mdns_dbg_printf("%s.%s.%s.%s.\n", name->host, name->service, name->proto, name->domain);
             } else if (type == MDNS_TYPE_SRV) {
-                if (!_mdns_parse_fqdn(data, data_ptr + MDNS_SRV_FQDN_OFFSET, name)) {
+                if (!_mdns_parse_fqdn(data, data + len, data_ptr + MDNS_SRV_FQDN_OFFSET, name)) {
                     _mdns_dbg_printf("ERROR: %s:%u\n", __FILE__, __LINE__);
                     continue;
                 }
@@ -4962,7 +4976,7 @@ void mdns_debug_packet(const uint8_t * data, size_t len)
                 _mdns_dbg_printf(IPSTR "\n", IP2STR(&ip));
             } else if (type == MDNS_TYPE_NSEC) {
                 const uint8_t * old_ptr = data_ptr;
-                const uint8_t * new_ptr = _mdns_parse_fqdn(data, data_ptr, name);
+                const uint8_t * new_ptr = _mdns_parse_fqdn(data, data + len, data_ptr, name);
                 if (new_ptr) {
                     _mdns_dbg_printf("%s.%s.%s.%s. ", name->host, name->service, name->proto, name->domain);
                     size_t diff = new_ptr - old_ptr;
